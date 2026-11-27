@@ -155,7 +155,7 @@ class GenerationServer(Configurable):
     ) -> None:
         """Accept model calls for `session_id`, as calls of rollout group `group_id` with the
         run's `sampling`. A call whose top-k/top-p differ from it (an env's own sampling
-        override) answers 422: the batcher and the loss assume the run's, e.g. replaying
+        override) answers 422: the training batch builder and the loss assume the run's, e.g. replaying
         kept sets only when the run samples with top-k/top-p."""
         self.group_ids[session_id] = group_id
         self.sampling_by_session[session_id] = sampling
