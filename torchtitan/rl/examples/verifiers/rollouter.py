@@ -304,13 +304,15 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                     top_p=sampling.top_p,
                     max_tokens=sampling.max_tokens,
                     seed=sampling.seed,
-                    # Score centering: `renderers` asks the generation server for each token's
-                    # top-k head and stores it on the trace.
+                    # Score centering, or top-k/top-p replay: `renderers` asks the generation
+                    # server for each token's top-k head (with top-k/top-p, its kept set) and
+                    # stores it on the trace.
                     **(
                         {"logprobs": sampling.num_topk_logprobs}
                         if sampling.num_topk_logprobs > 0
                         else {}
                     ),
+                    **({} if sampling.top_k is None else {"top_k": sampling.top_k}),
                 ),
             )
 
@@ -321,7 +323,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 # Verifiers calls this before the trace's first model call.
                 session_ids.append(trace.id)
                 self._generation_server.start_session(
-                    session_id=trace.id, group_id=group_id
+                    session_id=trace.id, group_id=group_id, sampling=sampling
                 )
 
             # TODO: free each session's KV cache once its agent stops and its last model call ends.
