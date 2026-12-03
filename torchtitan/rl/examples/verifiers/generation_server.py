@@ -54,7 +54,8 @@ class GenerationServer(Configurable):
                                                                       generate_fn --> generator
                                 <---- token ids + logprobs ----------  <-- Completion --
 
-    Verifiers keeps each completion's tokens and logprobs in its trace. This server keeps what a
+    Verifiers keeps each completion's tokens and logprobs in its trace, and, when its train client
+    asks for top logprobs (score centering), each token's top-k head. This server keeps what a
     trace has no field for: each session's policy versions and generator metrics.
     """
 
@@ -174,7 +175,8 @@ class GenerationServer(Configurable):
             400  a prompt with no room for an output token
             422  no X-Session-ID header, a session `start_session` didn't open, or a malformed body
             500  `generate_fn` raised, or the completion's token ids and logprobs differ in length
-            502  no completion, or a finish reason other than "stop" or "length"
+            502  no completion, no top-k logprobs when asked for them, or a finish reason other
+                 than "stop" or "length"
 
         Example request and reply (one completion of 2 tokens):
 
@@ -186,6 +188,11 @@ class GenerationServer(Configurable):
                       "choices": [{"token_ids": [9707, 151645], "finish_reason": "stop",
                                    "completion_logprobs": {"data": "<base64 float32>",
                                                            "shape": [2], "dtype": "float32"}}]}
+
+        With score centering (k top logprobs), the train client asks for ``"logprobs": k + 2`` and
+        ``"extra_args": {"prl_compact_logprobs": true}``, and the reply carries
+        ``"compact_logprobs"`` instead (`_compact_logprobs`), from which it picks each token's
+        top-k head for the trace.
         """
         # ======== Check the request ========
         if self.generate_fn is None:
@@ -299,21 +306,35 @@ class GenerationServer(Configurable):
         # Pack logprobs as one base64 float32 array for `renderers` (16K tokens encode+decode
         # on CPU: 2.6 ms vs 31 ms for one JSON dict per token).
         logprobs = np.asarray(completion.token_logprobs, dtype=np.float32)
+        choice: dict[str, object] = {
+            "index": 0,
+            "token_ids": completion.token_ids,
+            "finish_reason": completion.finish_reason,
+        }
+        if sampling.num_topk_logprobs > 0:
+            if completion.topk_token_ids is None or completion.topk_logprobs is None:
+                return web.json_response(
+                    {
+                        "error": f"generation returned no top-k logprobs for {request_id}"
+                    },
+                    status=502,
+                )
+            choice["compact_logprobs"] = _compact_logprobs(
+                token_ids=completion.token_ids,
+                token_logprobs=logprobs,
+                topk_token_ids=completion.topk_token_ids,
+                topk_logprobs=completion.topk_logprobs,
+            )
+        else:
+            choice["completion_logprobs"] = {
+                "data": base64.b64encode(logprobs.tobytes()).decode(),
+                "shape": [len(logprobs)],
+                "dtype": "float32",
+            }
         return web.json_response(
             {
                 "request_id": completion.request_id,
-                "choices": [
-                    {
-                        "index": 0,
-                        "token_ids": completion.token_ids,
-                        "completion_logprobs": {
-                            "data": base64.b64encode(logprobs.tobytes()).decode(),
-                            "shape": [len(logprobs)],
-                            "dtype": "float32",
-                        },
-                        "finish_reason": completion.finish_reason,
-                    }
-                ],
+                "choices": [choice],
                 "prompt_logprobs": None,
                 "kv_transfer_params": None,
             }
@@ -370,12 +391,31 @@ def _parse_sampling_config(value: object):
     }
     protocol_fields = {
         "logprobs",
+        "extra_args",
         "skip_special_tokens",
         "routed_experts_prompt_start",
     }
     unsupported = set(value) - supported - protocol_fields
     if unsupported:
         raise ValueError(f"unsupported sampling parameters: {sorted(unsupported)}")
+    # `renderers` asks for 1 logprob (the sampled token's), or, for a top-k head, for k + 2 in its
+    # compact format: it picks the head from them, shortened where tokens tie at the boundary.
+    num_logprobs = value.get("logprobs", 1)
+    extra_args = value.get("extra_args") or {}
+    if num_logprobs == 1 and not extra_args:
+        num_topk_logprobs = 0
+    elif (
+        type(num_logprobs) is int
+        and num_logprobs > 1
+        and extra_args == {"prl_compact_logprobs": True}
+    ):
+        num_topk_logprobs = num_logprobs
+    else:
+        raise ValueError(
+            "sampling_params must ask for logprobs=1, or logprobs > 1 with extra_args "
+            f"{{'prl_compact_logprobs': True}}; got logprobs={num_logprobs!r}, "
+            f"extra_args={extra_args!r}"
+        )
     # Verifiers sends top_k=-1 and min_p=0.0 on every call. Refuse values that filter: the trainer
     # computes logprobs over the full vocabulary. TODO(mask-replay): allow them, as for top_p < 1.
     top_k, min_p = value.get("top_k", -1), value.get("min_p", 0.0)
@@ -401,4 +441,34 @@ def _parse_sampling_config(value: object):
         max_tokens=int(value["max_tokens"]),
         seed=value.get("seed"),
         stop_token_ids=stop_token_ids,
+        num_topk_logprobs=num_topk_logprobs,
     )
+
+
+def _compact_logprobs(
+    *,
+    token_ids: list[int],
+    token_logprobs: np.ndarray,
+    topk_token_ids: np.ndarray,
+    topk_logprobs: np.ndarray,
+) -> dict[str, object]:
+    """`renderers`' compact logprob rows (``u32-f32-le-v1``, as prime-rl's vLLM server sends):
+    per token its sampled id and logprob, then its top-k ids and logprobs. The sampled id
+    repeats when it is in the top-k, with the same logprob (`renderers` checks that they agree;
+    both engines compute them in one pass).
+
+    Example (k = 2):
+
+        token_ids = [7, 9];  topk_token_ids = [[7, 3], [4, 5]]
+        -> rows [7, 7, 3], [9, 4, 5];  offsets [0, 3, 6];  num_top_logprobs 2
+        data = base64(ids as little-endian uint32, then logprobs as little-endian float32)
+    """
+    ids = np.concatenate([np.asarray(token_ids)[:, None], topk_token_ids], axis=1)
+    values = np.concatenate([token_logprobs[:, None], topk_logprobs], axis=1)
+    data = ids.astype("<u4").tobytes() + values.astype("<f4").tobytes()
+    return {
+        "format": "u32-f32-le-v1",
+        "offsets": list(range(0, ids.size + 1, ids.shape[1])),
+        "num_top_logprobs": topk_token_ids.shape[1],
+        "data": base64.b64encode(data).decode(),
+    }

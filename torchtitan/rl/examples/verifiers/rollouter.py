@@ -304,6 +304,13 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                     top_p=sampling.top_p,
                     max_tokens=sampling.max_tokens,
                     seed=sampling.seed,
+                    # Score centering: `renderers` asks the generation server for each token's
+                    # top-k head and stores it on the trace.
+                    **(
+                        {"logprobs": sampling.num_topk_logprobs}
+                        if sampling.num_topk_logprobs > 0
+                        else {}
+                    ),
                 ),
             )
 
@@ -359,6 +366,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 generation_metadata=generation_metadata_by_session[trace.id],
                 group_id=group_id,
                 rollout_id=rollout_id,
+                num_topk_logprobs=sampling.num_topk_logprobs,
             )
             status = self.rollout_status(
                 verifiers_episode=verifiers_episode, trace=trace
@@ -513,6 +521,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         generation_metadata: VerifiersGenerationMetadata | None,
         group_id: int,
         rollout_id: int,
+        num_topk_logprobs: int,
     ) -> list[RolloutTurn]:
         """Flatten a Verifiers trace into TitanRL rollout turns, one per span of trainable tokens.
 
@@ -525,6 +534,12 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
 
         A node shared by several branches is emitted once. Every turn gets the rollout-wide
         min/max policy version from the generation server; generator metrics go on turn 0 only.
+
+        With ``num_topk_logprobs`` = k > 0 (score centering), each completion token gets its top-k
+        head from the trace, as `renderers` picked it: k entries, fewer where tokens tie at the
+        boundary. Rows are padded to k with id 0 and logprob -inf, which score centering reads as
+        outside the head, e.g. k = 3: ids [5, 8] -> [5, 8, 0], logprobs [-0.1, -2.5] ->
+        [-0.1, -2.5, -inf].
         """
         if generation_metadata is None:
             if any(any(node.mask) for node in trace.nodes):
@@ -550,6 +565,22 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             # int32 and float32 arrays; the turns below keep views of them.
             token_ids = branch.token_ids
             logprobs = branch.logprobs
+            # Each token's top-k head: flat ids and logprobs, `counts[i]` entries for token i
+            # (0 off the sampled tokens).
+            # TODO(#6388): Verifiers main replaces TopLogprobs with SamplerSupport
+            # (PrimeIntellect-ai/verifiers#3123); read `branch.sampler_support` once a release
+            # has it.
+            heads = branch.top_logprobs if num_topk_logprobs > 0 else None
+            if num_topk_logprobs > 0:
+                if heads is None or len(heads.counts) != len(token_ids):
+                    raise ValueError(
+                        f"Verifiers trace {trace.id} branch {branch.index}: score centering "
+                        "needs a top-k head per token, got "
+                        f"{'none' if heads is None else len(heads.counts)} for "
+                        f"{len(token_ids)} tokens"
+                    )
+                head_offsets = np.zeros(len(heads.counts) + 1, dtype=np.int64)
+                np.cumsum(heads.counts, out=head_offsets[1:])
             branch_offset = 0
             reply_to: RolloutTurn | None = None
 
@@ -584,6 +615,30 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                     )
                     previous_token_ids = token_ids[:absolute_end]
 
+                    topk_token_ids = topk_logprobs = None
+                    if heads is not None:
+                        counts = heads.counts[absolute_start:absolute_end, None]
+                        # A head can be empty: renderers drops every token tied at its
+                        # boundary (e.g. k = 1 with the top two tied), and score centering
+                        # treats an all -inf row as an empty head.
+                        if (counts > num_topk_logprobs).any():
+                            raise ValueError(
+                                f"Verifiers trace {trace.id} branch {branch.index}: a top-k "
+                                f"head of {counts.max()} entries, more than "
+                                f"{num_topk_logprobs}"
+                            )
+                        # Columns past a head point at one appended padding entry.
+                        columns = np.arange(num_topk_logprobs)
+                        flat = np.where(
+                            columns < counts,
+                            head_offsets[absolute_start:absolute_end, None] + columns,
+                            len(heads.ids),
+                        )
+                        topk_token_ids = np.append(heads.ids, 0).astype(np.int32)[flat]
+                        topk_logprobs = np.append(heads.logprobs, -np.inf).astype(
+                            np.float32
+                        )[flat]
+
                     # TODO: record `RolloutTurn.prompt_messages` so saved rollouts include the task
                     #   prompt (empty today). Full per-turn copies scale as O(turns^2); turn 0 alone
                     #   would show the task.
@@ -602,6 +657,8 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                             completion_logprobs=logprobs[
                                 absolute_start:absolute_end
                             ].astype(np.float32, copy=False),
+                            completion_topk_token_ids=topk_token_ids,
+                            completion_topk_logprobs=topk_logprobs,
                             min_policy_version=generation_metadata.min_policy_version,
                             max_policy_version=generation_metadata.max_policy_version,
                             completion_message=message_to_wire(node.message),
