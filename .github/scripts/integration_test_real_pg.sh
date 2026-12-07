@@ -30,6 +30,8 @@ export HF_HOME="$RUNNER_TEMP/hf_home"
 export HF_DATASETS_CACHE="$RUNNER_TEMP/hf_home/datasets"
 
 pip config --user set global.progress_bar off
+# BISECT (throwaway branch): pin the torch nightly under test.
+TORCH_VERSION="$(cat .github/bisect/torch_version)"
 TORCH_SPEC="torch"
 if [ -n "${TORCH_VERSION}" ]; then
   TORCH_SPEC="torch==${TORCH_VERSION}"
@@ -37,6 +39,13 @@ fi
 python -m pip install --force-reinstall --pre \
   "${TORCH_SPEC}" torchvision --index-url "${INDEX_URL}"
 USE_CPP=0 python -m pip install --pre -r .github/requirements-torchao.txt --index-url "${INDEX_URL}"
+# BISECT: patch the installed wheel's torch Python files.
+TORCH_SITE="$(python -c 'import os, torch; print(os.path.dirname(torch.__file__))')"
+if [ -f .github/bisect/overlay.patch ]; then
+  patch -p1 -E --no-backup-if-mismatch -d "$(dirname "${TORCH_SITE}")" < .github/bisect/overlay.patch
+fi
+python -c 'import torch, torchvision; print("BISECT torch", torch.__version__, torch.version.git_version, "torchvision", torchvision.__version__)'
+md5sum "${TORCH_SITE}/_inductor/config.py" "${TORCH_SITE}/_dynamo/_preserve_global_state.py" || true
 
 GPU_ARCH="a10g"
 if [[ "${GPU_ARCH_TYPE}" == "rocm" ]]; then
@@ -89,13 +98,4 @@ python -m tests.integration_tests.run_tests \
   --test_suite "${TEST_SUITE}" --execution_mode real_pg --ngpu 8 \
   $EXPORT_ARG $TEST_NAME_ARG $TEST_SCOPE_ARG \
   "$RUNNER_ARTIFACT_DIR" || status=$?
-# Run the FLUX suite on the models job, then fail if either suite failed.
-if [[ "${TEST_SUITE}" == "models" ]]; then
-  python -m tests.integration_tests.run_tests \
-    --gpu_arch_type "${GPU_ARCH_TYPE}" \
-    --gpu_arch "$GPU_ARCH" \
-    --test_suite flux --execution_mode real_pg --ngpu 8 \
-    $TEST_NAME_ARG $TEST_SCOPE_ARG \
-    "$RUNNER_ARTIFACT_DIR/flux" || status=$?
-fi
 exit "$status"

@@ -134,7 +134,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test_suite: [features, models]
+        test_suite: [models]
         runner_config: ${{ fromJSON(needs.set-matrix-real-pg.outputs.matrix).include }}
     with:
       runner: ${{ matrix.runner_config.runner }}
