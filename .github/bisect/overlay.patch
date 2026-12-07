@@ -1,0 +1,697 @@
+diff -ruN base1207/torch/_dynamo/_preserve_global_state.py ovC_full/torch/_dynamo/_preserve_global_state.py
+--- a/torch/_dynamo/_preserve_global_state.py	2026-12-07 10:28:43.842474753 -0800
++++ b/torch/_dynamo/_preserve_global_state.py	2026-12-07 10:28:51.490555618 -0800
+@@ -73,15 +73,8 @@
+             maybe_disable_inference_mode_for_fake_prop(),
+         ):
+             prior_inference_mode = torch.is_inference_mode_enabled()
+-            # Save the process default and this thread's override separately:
+-            # restoring the resolved value through the global setter would
+-            # leak a torch.deterministic_policy scope into the process default.
+-            prior_deterministic, prior_warn_only = (
+-                torch._C._get_deterministic_algorithms_default()
+-            )
+-            prior_deterministic_override = (
+-                torch._C._get_deterministic_algorithms_override()
+-            )
++            prior_deterministic = torch.are_deterministic_algorithms_enabled()
++            prior_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+             import torch._inductor.config as inductor_config
+ 
+             prior_inductor_deterministic = inductor_config.deterministic
+@@ -115,9 +108,10 @@
+                 torch._C._set_deterministic_algorithms(
+                     prior_deterministic, warn_only=prior_warn_only
+                 )
+-                torch._C._set_deterministic_algorithms_override(
+-                    prior_deterministic_override
+-                )
++                # Not torch.use_deterministic_algorithms(prior_deterministic): it
++                # would also set Inductor's flag to prior_deterministic, turning
++                # off deterministic mode set through Inductor alone. Restore the
++                # flag to its own prior value instead.
+                 if inductor_config.deterministic != prior_inductor_deterministic:
+                     inductor_config.deterministic = prior_inductor_deterministic
+                 torch.random.set_rng_state(torch_rng_state)
+diff -ruN base1207/torch/_dynamo/trace_rules.py ovC_full/torch/_dynamo/trace_rules.py
+--- a/torch/_dynamo/trace_rules.py	2026-12-07 10:28:44.390142045 -0800
++++ b/torch/_dynamo/trace_rules.py	2026-12-07 10:28:51.490350487 -0800
+@@ -216,12 +216,6 @@
+     "torch._C._to_dlpack": SkipFunctionVariable,
+     "torch._C._group_tensors_by_device_and_dtype": TorchInGraphFunctionVariable,
+     "torch.to_dlpack": SkipFunctionVariable,
+-    # Graph break on these deterministic-policy accessors (see
+-    # torch.deterministic_policy). GlobalStateGuard guards on the resolved
+-    # policy, so code around a scope can still compile.
+-    "torch._C._get_deterministic_algorithms_default": SkipFunctionVariable,
+-    "torch._C._get_deterministic_algorithms_override": SkipFunctionVariable,
+-    "torch._C._set_deterministic_algorithms_override": SkipFunctionVariable,
+     "torch._check": TorchInGraphFunctionVariable,
+     "torch._check_with": TorchInGraphFunctionVariable,
+     "torch._check_index": TorchInGraphFunctionVariable,
+diff -ruN base1207/torch/_inductor/autotune_process.py ovC_full/torch/_inductor/autotune_process.py
+--- a/torch/_inductor/autotune_process.py	2026-12-07 10:28:45.401131064 -0800
++++ b/torch/_inductor/autotune_process.py	2026-12-07 10:28:51.490798243 -0800
+@@ -21,7 +21,7 @@
+ from collections.abc import Callable, Iterable, Sequence
+ from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+ from ctypes import byref, c_size_t, c_void_p, CDLL
+-from typing import Any, cast, IO, ParamSpec, TYPE_CHECKING, TypeVar
++from typing import Any, cast, IO, TYPE_CHECKING
+ from typing_extensions import override
+ 
+ import torch
+@@ -360,30 +360,6 @@
+         self.start()
+ 
+ 
+-_P = ParamSpec("_P")
+-_R = TypeVar("_R")
+-
+-
+-class _AutotuneThreadPoolExecutor(ThreadPoolExecutor):
+-    @override
+-    def submit(
+-        self, fn: Callable[_P, _R], /, *args: _P.args, **kwargs: _P.kwargs
+-    ) -> Future[_R]:
+-        # Workers need the submitting thread's config settings (ContextVars) and
+-        # deterministic algorithms setting (ATen thread-local state).
+-        ctx = contextvars.copy_context()
+-        deterministic_algorithms = (
+-            torch.are_deterministic_algorithms_enabled(),
+-            torch.is_deterministic_algorithms_warn_only_enabled(),
+-        )
+-
+-        def run() -> _R:
+-            with torch._deterministic_algorithms_override(deterministic_algorithms):
+-                return ctx.run(fn, *args, **kwargs)
+-
+-        return super().submit(run)
+-
+-
+ class TuningPoolBase:
+     """
+     Base class for pools that benchmark kernels in parallel across devices.
+@@ -395,9 +371,7 @@
+     accordingly.
+     """
+ 
+-    def __init__(
+-        self, executor_cls: type[ThreadPoolExecutor] = ThreadPoolExecutor
+-    ) -> None:
++    def __init__(self) -> None:
+         self.devices = self.get_device_list()
+         autotuning_log.debug(
+             "%s autotune device list: %s", type(self).__name__, self.devices
+@@ -405,7 +379,7 @@
+ 
+         # Threads block on an available per-device resource, so match the
+         # number of threads to the number of devices.
+-        self.executor = executor_cls(max_workers=len(self.devices))
++        self.executor = ThreadPoolExecutor(max_workers=len(self.devices))
+ 
+     @staticmethod
+     def get_device_list() -> Sequence[int | None]:
+@@ -546,7 +520,7 @@
+         """
+         Initialize the thread pool with per-device locks.
+         """
+-        super().__init__(_AutotuneThreadPoolExecutor)
++        super().__init__()
+ 
+         # Create locks for thread-safe device access
+         self.device_locks = {device: threading.Lock() for device in self.devices}
+@@ -1891,10 +1865,8 @@
+         from torch._inductor.utils import should_use_thread_workers
+ 
+         if should_use_thread_workers():
+-            pool: ProcessPoolExecutor | ThreadPoolExecutor = (
+-                _AutotuneThreadPoolExecutor(
+-                    max_workers=1,
+-                )
++            pool: ProcessPoolExecutor | ThreadPoolExecutor = ThreadPoolExecutor(
++                max_workers=1,
+             )
+             autotuning_log.info("AutotuneProcessPool created (thread mode)")
+         else:
+@@ -2048,7 +2020,7 @@
+     _lock = threading.Lock()
+ 
+     def __init__(self, max_workers: int = 4):
+-        self._executor = _AutotuneThreadPoolExecutor(max_workers=max_workers)
++        self._executor = ThreadPoolExecutor(max_workers=max_workers)
+ 
+     @classmethod
+     def get_instance(cls) -> PrecompileThreadPool:
+@@ -2061,6 +2033,9 @@
+         return cls._instance
+ 
+     def submit(self, fn, *args, **kwargs):
++        ctx = contextvars.copy_context()
++        # Need to copy context so workers have access to the correct config settings
++        fn = functools.partial(ctx.run, fn)
+         return self._executor.submit(fn, *args, **kwargs)
+ 
+     def _shutdown(self, wait: bool = False):
+diff -ruN base1207/torch/_inductor/codegen/simd.py ovC_full/torch/_inductor/codegen/simd.py
+--- a/torch/_inductor/codegen/simd.py	2026-12-07 10:28:45.671270669 -0800
++++ b/torch/_inductor/codegen/simd.py	2026-12-07 10:28:51.490998767 -0800
+@@ -3898,7 +3898,7 @@
+ 
+         # The autotuning is skipped in deterministic mode
+         if (
+-            not torch._inductor.config.deterministic_mode_enabled()
++            not torch._inductor.config.deterministic
+             and config.triton.mix_order_reduction_split_size is None
+             and not kernel.fixed_config
+             and (
+@@ -5923,7 +5923,7 @@
+                 deterministic_compile_time_fallback = (
+                     per_subkernel_blocks
+                     and config.combo_kernel_compile_time_autotune
+-                    and config.deterministic_mode_enabled()
++                    and config.deterministic
+                 )
+                 if (
+                     enable_autotune
+diff -ruN base1207/torch/_inductor/codegen/triton.py ovC_full/torch/_inductor/codegen/triton.py
+--- a/torch/_inductor/codegen/triton.py	2026-12-07 10:28:45.774056586 -0800
++++ b/torch/_inductor/codegen/triton.py	2026-12-07 10:28:51.491233641 -0800
+@@ -3941,8 +3941,7 @@
+         # to filter triton configs. Return false immediately to avoid
+         # increasing compilation time when the mode is off.
+         if not (
+-            config.deterministic_mode_enabled()
+-            or config.test_configs.force_filter_reduction_configs
++            config.deterministic or config.test_configs.force_filter_reduction_configs
+         ):
+             return False
+         support_vars = index.free_symbols
+@@ -8160,8 +8159,7 @@
+             "min_split_scan_rblock": config.triton.min_split_scan_rblock,
+             "spill_threshold": config.triton.spill_threshold,
+             "store_cubin": config.triton.store_cubin,
+-            "deterministic": config.deterministic_mode_enabled()
+-            or config.batch_invariant,
++            "deterministic": config.deterministic or config.batch_invariant,
+             "batch_invariant": config.batch_invariant,
+             "force_filter_reduction_configs": config.test_configs.force_filter_reduction_configs,
+             "mix_order_reduction_allow_multi_stages": config.triton.mix_order_reduction_allow_multi_stages,
+@@ -8228,10 +8226,7 @@
+             device = V.graph.get_current_device_or_throw()
+             if triton_meta_device_props(device).cc == 100:
+                 out["sm100_outer_reduction_r0_block_8"] = True
+-        if (
+-            config.deterministic_mode_enabled()
+-            or config.test_configs.force_filter_reduction_configs
+-        ):
++        if config.deterministic or config.test_configs.force_filter_reduction_configs:
+             out["has_loadstore_with_contiguous_rdim"] = (
+                 self.has_load_with_contiguous_rdim
+                 or self.has_store_with_contiguous_rdim
+@@ -9791,7 +9786,8 @@
+                 or device_props.major < 9
+                 or not config.assume_aligned_inputs
+             )
+-            or config.deterministic_mode_enabled()
++            or config.deterministic
++            or torch.are_deterministic_algorithms_enabled()
+             or config.batch_invariant
+             or config.triton.multi_kernel > 1
+             or config.cpp_wrapper
+diff -ruN base1207/torch/_inductor/compile_fx_ext.py ovC_full/torch/_inductor/compile_fx_ext.py
+--- a/torch/_inductor/compile_fx_ext.py	2026-12-07 10:28:45.881206507 -0800
++++ b/torch/_inductor/compile_fx_ext.py	2026-12-07 10:28:51.491492242 -0800
+@@ -223,9 +223,6 @@
+     deterministic_guard_for_testing: (  # type: ignore[name-defined]  # mypy bug
+         torch.testing._internal.common_utils.DeterministicGuard | None
+     )
+-    # The parent thread's resolved (mode, warn_only) deterministic setting,
+-    # which codegen reads through torch.are_deterministic_algorithms_enabled().
+-    deterministic_algorithms: tuple[bool, bool]
+     logger_state: _LoggerState
+     lowering: _LoweringSerializer
+     fake_tensor_mode: _FakeTensorModeSerializer
+@@ -597,10 +594,6 @@
+                 },
+                 _VirtualizedSerializer.serialize(),
+                 deterministic_guard_for_testing,
+-                (
+-                    torch.are_deterministic_algorithms_enabled(),
+-                    torch.is_deterministic_algorithms_warn_only_enabled(),
+-                ),
+                 logger_state,
+                 lowering,
+                 fake_tensor_mode,
+@@ -654,9 +647,6 @@
+             captured_logs = stack.enter_context(input.logger_state)
+             if input.deterministic_guard_for_testing:
+                 stack.enter_context(input.deterministic_guard_for_testing)
+-            stack.enter_context(
+-                torch._deterministic_algorithms_override(input.deterministic_algorithms)
+-            )
+             stack.enter_context(torch._guards.tracing(input.tracing_context))
+             stack.enter_context(DebugContext())
+ 
+diff -ruN base1207/torch/_inductor/config.py ovC_full/torch/_inductor/config.py
+--- a/torch/_inductor/config.py	2026-12-07 10:28:46.066224501 -0800
++++ b/torch/_inductor/config.py	2026-12-07 10:28:51.491771181 -0800
+@@ -1034,7 +1034,7 @@
+     if hasattr(autoheuristic_use, name):
+         attr = getattr(autoheuristic_use, name)
+         if attr is None:
+-            return torch._inductor.config.deterministic_mode_enabled()
++            return torch._inductor.config.deterministic
+         return attr
+     else:
+         # For test compatibility with non-standard ops (e.g. "test", "foo" used in tests)
+@@ -1318,21 +1318,9 @@
+ split_reductions = os.getenv("TORCHINDUCTOR_SPLIT_REDUCTIONS", "1") == "1"
+ 
+ # A deterministic mode that skips any on device benchmarking in Inductor
+-# if we know they affect numerics. False does not opt out when deterministic
+-# algorithms are enabled for this thread. WARNING: Expect perf hit in this mode.
++# if we know they affect numerics.  WARNING: Expect perf hit in this mode.
+ deterministic = os.getenv("TORCHINDUCTOR_DETERMINISTIC") == "1"
+ 
+-
+-def deterministic_mode_enabled() -> bool:
+-    """Whether ``deterministic`` is set or deterministic algorithms are enabled
+-    for the current OS thread.
+-    """
+-    return (
+-        torch._inductor.config.deterministic
+-        or torch.are_deterministic_algorithms_enabled()
+-    )
+-
+-
+ # Batch-invariant mode: stable per-sample compiled kernel across batch sizes. Implies deterministic.
+ batch_invariant = os.getenv("TORCHINDUCTOR_BATCH_INVARIANT") == "1"
+ 
+diff -ruN base1207/torch/_inductor/fx_passes/overlap_scheduling.py ovC_full/torch/_inductor/fx_passes/overlap_scheduling.py
+--- a/torch/_inductor/fx_passes/overlap_scheduling.py	2026-12-07 10:28:46.246365928 -0800
++++ b/torch/_inductor/fx_passes/overlap_scheduling.py	2026-12-07 10:28:51.492020819 -0800
+@@ -448,7 +448,7 @@
+         self.insert_overlap_deps = insert_overlap_deps
+         self.max_compute_pre_fetch = max_compute_pre_fetch
+         # In deterministic mode, force analytical estimation to avoid GPU sync
+-        if config.deterministic_mode_enabled():
++        if config.deterministic:
+             self.collective_estimator = "analytical"
+             self.compute_estimator = "analytical"
+         else:
+diff -ruN base1207/torch/_inductor/fx_passes/pad_mm.py ovC_full/torch/_inductor/fx_passes/pad_mm.py
+--- a/torch/_inductor/fx_passes/pad_mm.py	2026-12-07 10:28:46.297579277 -0800
++++ b/torch/_inductor/fx_passes/pad_mm.py	2026-12-07 10:28:51.492179763 -0800
+@@ -214,7 +214,7 @@
+     # In deterministic mode, we can't safely benchmark - disallow padding
+     # Check this after other basic checks so force_shape_pad/autoheuristic can override
+     if (
+-        torch._inductor.config.deterministic_mode_enabled()
++        torch._inductor.config.deterministic
+         and not torch._inductor.config.force_shape_pad
+         and not torch._inductor.config.use_autoheuristic("pad_mm")
+     ):
+@@ -802,7 +802,7 @@
+                 return ah_should_pad
+ 
+         # AH didn't make a decision, so if we're in deterministic mode, we should return false
+-        if torch._inductor.config.deterministic_mode_enabled():
++        if torch._inductor.config.deterministic:
+             return False
+ 
+         if ori_time is None:
+diff -ruN base1207/torch/_inductor/lowering.py ovC_full/torch/_inductor/lowering.py
+--- a/torch/_inductor/lowering.py	2026-12-07 10:28:46.812007546 -0800
++++ b/torch/_inductor/lowering.py	2026-12-07 10:28:51.492340856 -0800
+@@ -1606,7 +1606,9 @@
+             x.mark_reuse(
+                 int(V.graph.sizevars.guarding_hint_or_throw(sympy_product(sizes)))
+                 // x_size_product,
+-                graph_reuse=graph_fanout or config.deterministic_mode_enabled(),
++                graph_reuse=graph_fanout
++                or config.deterministic
++                or torch.are_deterministic_algorithms_enabled(),
+             )
+     return TensorBox(ExpandView.create(x.data, tuple(sizes)))
+ 
+diff -ruN base1207/torch/_inductor/runtime/benchmarking.py ovC_full/torch/_inductor/runtime/benchmarking.py
+--- a/torch/_inductor/runtime/benchmarking.py	2026-12-07 10:28:47.015341729 -0800
++++ b/torch/_inductor/runtime/benchmarking.py	2026-12-07 10:28:51.492622529 -0800
+@@ -156,7 +156,7 @@
+ 
+ 
+ def may_ban_benchmarking() -> None:
+-    if torch._inductor.config.deterministic_mode_enabled():
++    if torch._inductor.config.deterministic:
+         raise RuntimeError("""In the deterministic mode of Inductor, we will avoid those
+         benchmarkings that would cause non-deterministic results. Only benchmarkings in the vetted
+         scenarios are allowed. Examples include autotuning for triton configs of pointwise kernels.
+diff -ruN base1207/torch/_inductor/scheduler.py ovC_full/torch/_inductor/scheduler.py
+--- a/torch/_inductor/scheduler.py	2026-12-07 10:28:47.132849750 -0800
++++ b/torch/_inductor/scheduler.py	2026-12-07 10:28:51.492849418 -0800
+@@ -5647,7 +5647,7 @@
+             config.combo_kernels_autotune > 0
+             and config.combo_kernel_per_subkernel_blocks
+             and config.combo_kernel_compile_time_autotune
+-            and not config.deterministic_mode_enabled()
++            and not config.deterministic
+         ):
+             indirect_nodes = [
+                 n
+@@ -6615,10 +6615,7 @@
+ 
+         # reorder_for_compute_comm_overlap may do benchmarking to estimate
+         # op runtime. Disable it for now in deterministic mode.
+-        if (
+-            not config.deterministic_mode_enabled()
+-            and config.reorder_for_compute_comm_overlap
+-        ):
++        if not config.deterministic and config.reorder_for_compute_comm_overlap:
+             if not config.reorder_for_peak_memory:
+                 from .memory import assign_memory_planning_info_for_scheduler_buffers
+ 
+diff -ruN base1207/torch/_inductor/select_algorithm.py ovC_full/torch/_inductor/select_algorithm.py
+--- a/torch/_inductor/select_algorithm.py	2026-12-07 10:28:47.182105317 -0800
++++ b/torch/_inductor/select_algorithm.py	2026-12-07 10:28:51.493147996 -0800
+@@ -4806,7 +4806,7 @@
+                 _maybe_pretune_tunableop(choices[0])
+                 return node, choices[0]
+ 
+-        if config.deterministic_mode_enabled():
++        if config.deterministic:
+             choice = self.pick_deterministic_choice(choices)
+             node = choice.output_node()
+             _maybe_pretune_tunableop(choice)
+diff -ruN base1207/torch/__init__.py ovC_full/torch/__init__.py
+--- a/torch/__init__.py	2026-12-07 10:28:43.238015035 -0800
++++ b/torch/__init__.py	2026-12-07 10:28:51.490040361 -0800
+@@ -9,7 +9,6 @@
+ """
+ 
+ import builtins
+-import contextlib
+ import ctypes
+ import functools
+ import glob
+@@ -24,11 +23,7 @@
+ import typing
+ import typing_extensions
+ import warnings
+-from collections.abc import (
+-    Callable as _Callable,
+-    Iterator as _Iterator,
+-    Sequence as _Sequence,
+-)
++from collections.abc import Callable as _Callable, Sequence as _Sequence
+ from types import ModuleType as _ModuleType
+ from typing import (
+     Any as _Any,
+@@ -123,7 +118,6 @@
+     "chunk",
+     "compile",
+     "cond",
+-    "deterministic_policy",
+     "enable_grad",
+     "export",
+     "get_default_device",
+@@ -1825,10 +1819,6 @@
+     .. note:: :func:`torch.set_deterministic_debug_mode` offers an alternative
+         interface for this feature.
+ 
+-    .. note:: This sets the process-wide default. Inside a
+-        :func:`torch.deterministic_policy` scope, the scope's setting stays in
+-        effect for that thread until the scope exits.
+-
+     The following normally-nondeterministic operations will act
+     deterministically when ``mode=True``:
+ 
+@@ -1932,11 +1922,9 @@
+     nondeterministic operations.
+ 
+ 
+-    When deterministic algorithms are enabled for the current thread, Inductor uses
+-    its deterministic mode even if ``torch._inductor.config.deterministic`` is False.
+-    This function does not modify that flag: an independent Inductor opt-in remains
+-    in effect when deterministic algorithms are disabled. In deterministic mode,
+-    Inductor avoids on-device benchmarking that can affect numerics. This includes:
++    When this setting is turned on, the Inductor deterministic mode is also tuned on
++    automatically. In deterministic mode, Inductor would avoid doing on device benchmarking
++    that affect numerics. This includes:
+ 
+       - don't pad matmul input shapes. Without enabling deterministic mode, Inductor would do
+         benchmarking to check if padding matmul shape is beneficial.
+@@ -1982,109 +1970,27 @@
+         ...
+         RuntimeError: avg_pool3d_backward_cuda does not have a deterministic implementation...
+     """
++    import torch._inductor.config as inductor_config
++
++    inductor_config.deterministic = mode
+     _C._set_deterministic_algorithms(mode, warn_only=warn_only)
+ 
+ 
+ def are_deterministic_algorithms_enabled() -> builtins.bool:
+-    r"""Returns True if deterministic algorithms are enabled for the current
+-    OS thread, using its override if present or the process-wide default
+-    otherwise. Refer to :func:`torch.deterministic_policy` and
+-    :func:`torch.use_deterministic_algorithms` for more details.
++    r"""Returns True if the global deterministic flag is turned on. Refer to
++    :func:`torch.use_deterministic_algorithms` documentation for more details.
+     """
+     return _C._get_deterministic_algorithms()
+ 
+ 
+ def is_deterministic_algorithms_warn_only_enabled() -> builtins.bool:
+-    r"""Returns True if deterministic algorithms are set to warn only for the
+-    current thread. Refer to :func:`torch.are_deterministic_algorithms_enabled`
+-    and :func:`torch.use_deterministic_algorithms` for more details.
++    r"""Returns True if the global deterministic flag is set to warn only.
++    Refer to :func:`torch.use_deterministic_algorithms` documentation for more
++    details.
+     """
+     return _C._get_deterministic_algorithms_warn_only()
+ 
+ 
+-def _parse_deterministic_debug_mode(
+-    debug_mode: builtins.int | str,
+-) -> tuple[builtins.bool, builtins.bool]:
+-    # Returns (mode, warn_only) for a torch.set_deterministic_debug_mode value.
+-    # NOTE: builtins.int is used here because int in this scope resolves
+-    # to torch.int
+-    if not isinstance(debug_mode, (builtins.int, str)):
+-        raise TypeError(f"debug_mode must be str or int, but got {type(debug_mode)}")
+-    settings = {
+-        "default": (False, False),
+-        "warn": (True, True),
+-        "error": (True, False),
+-        0: (False, False),
+-        1: (True, True),
+-        2: (True, False),
+-    }
+-    if debug_mode not in settings:
+-        if isinstance(debug_mode, str):
+-            raise RuntimeError(
+-                "invalid value of debug_mode, expected one of `default`, "
+-                f"`warn`, `error`, but got {debug_mode}"
+-            )
+-        raise RuntimeError(
+-            f"invalid value of debug_mode, expected 0, 1, or 2, but got {debug_mode}"
+-        )
+-    return settings[debug_mode]
+-
+-
+-@contextlib.contextmanager
+-def _deterministic_algorithms_override(
+-    setting: tuple[builtins.bool, builtins.bool] | None,
+-) -> _Iterator[None]:
+-    # Sets this thread's (mode, warn_only) override, or clears it for None,
+-    # and restores the previous override on exit.
+-    prev = _C._get_deterministic_algorithms_override()
+-    _C._set_deterministic_algorithms_override(setting)
+-    try:
+-        yield
+-    finally:
+-        _C._set_deterministic_algorithms_override(prev)
+-
+-
+-def deterministic_policy(
+-    debug_mode: builtins.int | str,
+-) -> contextlib.AbstractContextManager[None]:
+-    r"""Context manager that overrides the deterministic debug mode for the
+-    current OS thread until the scope exits. Calls to
+-    :func:`torch.use_deterministic_algorithms` change the process-wide default
+-    without changing an active override. For temporary changes, use a nested
+-    scope rather than saving :func:`torch.are_deterministic_algorithms_enabled` and
+-    restoring it with the process-wide setter: the getter returns the effective
+-    thread setting, not necessarily the process default.
+-
+-    In eager autograd, a backward op uses the stricter of its forward override
+-    and the backward caller's effective mode: ``"error"`` takes precedence over
+-    ``"warn"``, which takes precedence over ``"default"``. Ops recorded without
+-    an override and leaf gradient accumulation (including post-accumulate-grad
+-    hooks) use the caller's mode alone.
+-
+-    A backward graph compiled with deterministic algorithms disabled cannot run
+-    with them enabled, even in warn-only mode. Compiled Autograd does not apply
+-    per-node forward overrides.
+-
+-    ``at::launch`` tasks inherit the launching thread's override. New Python
+-    threads and ``at::parallel_for`` workers do not inherit overrides.
+-
+-    Compiled functions guard on the resolved policy.
+-
+-    Args:
+-        debug_mode(str or int): ``"default"``/0, ``"warn"``/1 or ``"error"``/2,
+-            as in :func:`torch.set_deterministic_debug_mode`.
+-
+-    Example::
+-
+-        >>> # xdoctest: +SKIP
+-        >>> with torch.deterministic_policy("error"):
+-        ...     y = model(x)
+-    """
+-    return _deterministic_algorithms_override(
+-        _parse_deterministic_debug_mode(debug_mode)
+-    )
+-
+-
+ def set_deterministic_debug_mode(debug_mode: builtins.int | str) -> None:
+     r"""Sets the debug mode for deterministic operations.
+ 
+@@ -2099,8 +2005,34 @@
+             nondeterministic operations.
+     """
+ 
+-    mode, warn_only = _parse_deterministic_debug_mode(debug_mode)
+-    use_deterministic_algorithms(mode, warn_only=warn_only)
++    # NOTE: builtins.int is used here because int in this scope resolves
++    # to torch.int
++    if not isinstance(debug_mode, (builtins.int, str)):
++        raise TypeError(f"debug_mode must be str or int, but got {type(debug_mode)}")
++
++    if isinstance(debug_mode, str):
++        if debug_mode == "default":
++            debug_mode = 0
++        elif debug_mode == "warn":
++            debug_mode = 1
++        elif debug_mode == "error":
++            debug_mode = 2
++        else:
++            raise RuntimeError(
++                "invalid value of debug_mode, expected one of `default`, "
++                f"`warn`, `error`, but got {debug_mode}"
++            )
++
++    if debug_mode == 0:
++        use_deterministic_algorithms(False)
++    elif debug_mode == 1:
++        use_deterministic_algorithms(True, warn_only=True)
++    elif debug_mode == 2:
++        use_deterministic_algorithms(True)
++    else:
++        raise RuntimeError(
++            f"invalid value of debug_mode, expected 0, 1, or 2, but got {debug_mode}"
++        )
+ 
+ 
+ def get_deterministic_debug_mode() -> builtins.int:
+diff -ruN base1207/torch/overrides.py ovC_full/torch/overrides.py
+--- a/torch/overrides.py	2026-12-07 10:28:49.100229951 -0800
++++ b/torch/overrides.py	2026-12-07 10:28:51.493355104 -0800
+@@ -313,7 +313,6 @@
+         torch.use_deterministic_algorithms,
+         torch.is_deterministic_algorithms_warn_only_enabled,
+         torch.set_deterministic_debug_mode,
+-        torch.deterministic_policy,
+         torch.get_device_module,
+         torch.get_deterministic_debug_mode,
+         torch.set_float32_matmul_precision,
+diff -ruN base1207/torch/testing/_internal/common_methods_invocations.py ovC_full/torch/testing/_internal/common_methods_invocations.py
+--- a/torch/testing/_internal/common_methods_invocations.py	2026-12-07 10:28:49.212217562 -0800
++++ b/torch/testing/_internal/common_methods_invocations.py	2026-12-07 10:28:51.493617596 -0800
+@@ -5806,23 +5806,22 @@
+         )
+ 
+ 
+-def _with_deterministic_algorithms(test):
+-    @wraps(test)
+-    def wrapper(*args, **kwargs):
+-        with torch.deterministic_policy("error"):
+-            return test(*args, **kwargs)
+-
+-    return wrapper
+-
+-
+-def _deterministic_topk_opinfo(variant_test_name, *, decorators, **kwargs):
+-    # Scope the test, not the op: fullgraph tests must be able to trace topk.
+-    return OpInfo(
+-        "topk", op=torch.topk, method_variant=torch.Tensor.topk,
+-        variant_test_name=variant_test_name,
+-        decorators=[*decorators, _with_deterministic_algorithms],
+-        **kwargs,
+-    )
++def _topk_deterministic(*args, **kwargs):
++    prior = torch.are_deterministic_algorithms_enabled()
++    try:
++        torch.use_deterministic_algorithms(True)
++        return torch.topk(*args, **kwargs)
++    finally:
++        torch.use_deterministic_algorithms(prior)
++
++
++def _topk_method_deterministic(self, *args, **kwargs):
++    prior = torch.are_deterministic_algorithms_enabled()
++    try:
++        torch.use_deterministic_algorithms(True)
++        return self.topk(*args, **kwargs)
++    finally:
++        torch.use_deterministic_algorithms(prior)
+ 
+ 
+ def _topk_dsl_skips(availability_decorator):
+@@ -23376,8 +23375,10 @@
+             ),
+             **{k: v for k, v in _cutedsl_topk_kwargs.items() if k != "skips"},
+         ),
+-        _deterministic_topk_opinfo(
+-            "cutedsl_optimized_deterministic",
++        OpInfo(
++            "topk", op=_topk_deterministic,
++            variant_test_name="cutedsl_optimized_deterministic",
++            method_variant=_topk_method_deterministic,
+             **_cutedsl_topk_kwargs,
+         ),
+     ])
+@@ -23538,8 +23539,10 @@
+             variant_test_name="flydsl_optimized",
+             **_flydsl_topk_kwargs,
+         ),
+-        _deterministic_topk_opinfo(
+-            "flydsl_optimized_deterministic",
++        OpInfo(
++            "topk", op=_topk_deterministic,
++            variant_test_name="flydsl_optimized_deterministic",
++            method_variant=_topk_method_deterministic,
+             **_flydsl_topk_kwargs,
+         ),
+     ])
+diff -ruN base1207/torch/testing/_internal/common_utils.py ovC_full/torch/testing/_internal/common_utils.py
+--- a/torch/testing/_internal/common_utils.py	2026-12-07 10:28:49.288427802 -0800
++++ b/torch/testing/_internal/common_utils.py	2026-12-07 10:28:51.494095386 -0800
+@@ -2946,13 +2946,9 @@
+ 
+     @classmethod
+     def _current_state(cls):
+-        # Snapshot the process-wide default, which _update sets, rather than
+-        # the resolved setting: restoring an active torch.deterministic_policy
+-        # scope's setting would leak it into the process default.
+-        deterministic, warn_only = torch._C._get_deterministic_algorithms_default()
+         return cls(
+-            deterministic,
+-            warn_only=warn_only,
++            torch.are_deterministic_algorithms_enabled(),
++            warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
+             fill_uninitialized_memory=torch.utils.deterministic.fill_uninitialized_memory,  # type: ignore[attr-defined]
+         )
+ 
